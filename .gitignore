@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+Output/
+ffmpeg*
+*.part
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.spec

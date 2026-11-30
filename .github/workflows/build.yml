@@ -1,0 +1,62 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar dependencias
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Garantir Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultPath)) {
+            choco install innosetup -y
+          }
+
+      - name: Compilar aplicativo e instalador
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Enviar artifact do instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: Instalador-Converter-MP3
+          path: Output/Instalador-Converter-MP3.exe
+          if-no-files-found: error
+
+      - name: Atualizar tag latest
+        shell: pwsh
+        run: |
+          git tag -f latest
+          git push -f origin latest
+
+      - name: Publicar release latest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Converter MP3 (última versão)
+          body: "Instalador Windows gerado automaticamente pelo GitHub Actions (commit ${{ github.sha }})."
+          files: Output/Instalador-Converter-MP3.exe
+          make_latest: "true"
