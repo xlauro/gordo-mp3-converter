@@ -23,7 +23,7 @@ jobs:
       - name: Instalar ffmpeg para testes
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg libavcodec-extra
 
       - name: Sincronizar dependencias
         run: uv sync --frozen
@@ -43,9 +43,16 @@ jobs:
   build:
     needs: check
     runs-on: windows-latest
+    env:
+      UV_PYTHON_PREFERENCE: only-system
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Configurar Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
       - name: Configurar uv
         uses: astral-sh/setup-uv@v5
