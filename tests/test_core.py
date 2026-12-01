@@ -2,16 +2,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import core
+
+
+@dataclass(frozen=True)
+class _StreamInfo:
+    codec_type: str
+    codec_name: str
+    sample_rate: int
+    channels: int
+    bit_rate: int
 
 
 def _run_ffmpeg(*args: str) -> None:
@@ -24,12 +36,41 @@ def _run_ffmpeg(*args: str) -> None:
     )
 
 
-def _ffprobe(path: Path) -> dict:
+def _ffprobe_streams(path: Path) -> list[_StreamInfo]:
     out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", str(path)],
         stdin=subprocess.DEVNULL,
+        text=True,
     )
-    return json.loads(out)
+    parsed: object = json.loads(out)
+    assert isinstance(parsed, dict)
+    data = cast(dict[str, object], parsed)
+    raw_streams = data.get("streams")
+    assert isinstance(raw_streams, list)
+    streams: list[_StreamInfo] = []
+    for item in cast(list[object], raw_streams):
+        assert isinstance(item, dict)
+        entry = cast(dict[str, object], item)
+        codec_type = entry.get("codec_type")
+        codec_name = entry.get("codec_name")
+        sample_rate = entry.get("sample_rate")
+        channels = entry.get("channels")
+        bit_rate = entry.get("bit_rate")
+        assert isinstance(codec_type, str)
+        assert isinstance(codec_name, str)
+        assert isinstance(sample_rate, str)
+        assert isinstance(channels, int)
+        assert isinstance(bit_rate, str)
+        streams.append(
+            _StreamInfo(
+                codec_type=codec_type,
+                codec_name=codec_name,
+                sample_rate=int(sample_rate),
+                channels=channels,
+                bit_rate=int(bit_rate),
+            )
+        )
+    return streams
 
 
 def _sha256(path: Path) -> str:
@@ -69,6 +110,14 @@ def _make_mp4_with_video(dest: Path, duration: float = 0.4) -> Path:
     return dest
 
 
+def _make_silent_mp4(dest: Path, duration: float = 0.4) -> Path:
+    _run_ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc=duration={duration}:size=64x64:rate=10",
+        "-c:v", "mpeg4", "-an", str(dest),
+    )
+    return dest
+
+
 def test_convert_mixed_formats_unicode_and_bad_file(tmp_path: Path) -> None:
     src_dir = tmp_path / "inputs"
     out_dir = tmp_path / "out"
@@ -95,15 +144,14 @@ def test_convert_mixed_formats_unicode_and_bad_file(tmp_path: Path) -> None:
     assert list(out_dir.glob("*.part")) == []
 
     for mp3 in saved:
-        info = _ffprobe(mp3)
-        streams = info["streams"]
+        streams = _ffprobe_streams(mp3)
         assert len(streams) == 1
         st = streams[0]
-        assert st["codec_type"] == "audio"
-        assert st["codec_name"] == "mp3"
-        assert int(st["sample_rate"]) == 44100
-        assert int(st["channels"]) == 2
-        assert 180_000 <= int(st["bit_rate"]) <= 205_000
+        assert st.codec_type == "audio"
+        assert st.codec_name == "mp3"
+        assert st.sample_rate == 44100
+        assert st.channels == 2
+        assert 180_000 <= st.bit_rate <= 205_000
 
     assert (out_dir / "Áudio da Vovó 🎵 fim.mp3").exists()
 
@@ -131,7 +179,7 @@ def test_duplicate_stems_never_overwrite(tmp_path: Path) -> None:
     f1 = _make_wav(d1 / "audio.wav")
     f2 = _make_ogg_opus(d2 / "audio.ogg")
 
-    saved, failed = core.convert_all([f1, f2], out_dir, lambda *_: None, threading.Event())
+    saved, failed = core.convert_all([f1, f2], out_dir, None, threading.Event())
     assert failed == []
     assert sorted(p.name for p in saved) == ["audio (1).mp3", "audio (2).mp3"]
     assert existing.read_bytes() == sentinel
@@ -165,7 +213,9 @@ def test_collect_inputs_recursive_filtering_dedupe_and_skip_output_mp3(tmp_path:
     assert collected == [loose_jpg, external_mp3, nested_ogg, ogg_in_out]
 
 
-def test_output_dir_persistence_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_output_dir_persistence_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
 
     # Missing config -> default created
@@ -187,6 +237,47 @@ def test_output_dir_persistence_and_fallback(tmp_path: Path, monkeypatch: pytest
     assert core.load_output_dir() == core.default_output_dir()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX chmod 0o555")
+def test_load_output_dir_falls_back_on_readonly_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32" and os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    readonly.chmod(0o555)
+    try:
+        assert not core.is_writable_dir(readonly)
+        core.save_output_dir(readonly)
+        assert core.load_output_dir() == core.default_output_dir()
+    finally:
+        readonly.chmod(0o755)
+
+
+def test_silent_mp4_fails_cleanly(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    silent = _make_silent_mp4(tmp_path / "mudo.mp4")
+
+    saved, failed = core.convert_all([silent], out_dir, None, threading.Event())
+    assert saved == []
+    assert failed == [silent]
+    assert list(out_dir.glob("*.mp3")) == []
+    assert list(out_dir.glob("*.part")) == []
+
+
+def test_zero_byte_input_fails_cleanly(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    empty = tmp_path / "vazio.ogg"
+    empty.write_bytes(b"")
+
+    saved, failed = core.convert_all([empty], out_dir, None, threading.Event())
+    assert saved == []
+    assert failed == [empty]
+    assert list(out_dir.glob("*.mp3")) == []
+    assert list(out_dir.glob("*.part")) == []
+
+
 def test_ffmpeg_exe_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Path(core.ffmpeg_exe()).exists()
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -205,6 +296,7 @@ def test_cancel_stops_ffmpeg_and_cleans_part_files(tmp_path: Path) -> None:
     started = threading.Event()
 
     def on_progress(done: int, total: int, name: str) -> None:
+        del done, total, name
         started.set()
 
     def trigger_cancel() -> None:
@@ -220,6 +312,7 @@ def test_cancel_stops_ffmpeg_and_cleans_part_files(tmp_path: Path) -> None:
     t.join(timeout=5.0)
 
     assert cancel.is_set()
+    assert failed == []
     assert len(saved) < len(files)
     assert elapsed < 5.0
     assert list(out_dir.glob("*.part")) == []

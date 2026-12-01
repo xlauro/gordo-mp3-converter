@@ -62,7 +62,7 @@ $IconPath = Join-Path $Root "app\icone.ico"
 $AppDir = Join-Path $Root "app"
 $EntryScript = Join-Path $Root "app\converter_mp3.pyw"
 
-& python -m PyInstaller `
+& uv run --frozen pyinstaller `
     --onedir `
     --noconsole `
     --noconfirm `

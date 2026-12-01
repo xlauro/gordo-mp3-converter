@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import subprocess
 import sys
 import threading
 import tkinter as tk
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog, font as tkfont, ttk
+from tkinter import filedialog, ttk
+from tkinter import font as tkfont
+from types import TracebackType
+from typing import TYPE_CHECKING, Protocol, cast
 
+import core
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
-APP_DIR = Path(__file__).resolve().parent
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
+if TYPE_CHECKING:
+    from tkinterdnd2 import DnDEvent, DnDWidget
 
-import core  # noqa: E402
+APP_DIR = Path(__file__).resolve().parent
+DEST_SEP = "\u203a"
 
 # Paleta de alto contraste (fundo claro, texto escuro, ações bem distintas)
 BG_MAIN = "#F7F8FA"
@@ -34,7 +41,6 @@ BLUE_BG = "#1D4ED8"
 BLUE_HOVER = "#1E40AF"
 GREEN_BG = "#15803D"
 GREEN_HOVER = "#166534"
-GREEN_SOFT = "#DCFCE7"
 RED_BG = "#B91C1C"
 RED_HOVER = "#991B1B"
 
@@ -47,20 +53,58 @@ WARN_LIST_BG = "#FFFBEB"
 WARN_BORDER = "#D97706"
 WARN_TEXT = "#78350F"
 
+type _FontSpec = tuple[str, int] | tuple[str, int, str]
+
+
+class _IconBitmapWindow(Protocol):
+    def iconbitmap(self, bitmap: str) -> object: ...
+
+
+class _SplitListTk(Protocol):
+    def splitlist(self, arg: str) -> tuple[str, ...]: ...
+
+
+class _LiftableWindow(Protocol):
+    def lift(self) -> None: ...
+
+
+class _YScrollable(Protocol):
+    def yview(self, *args: object) -> tuple[float, float] | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _ProgressMsg:
+    done: int
+    total: int
+    current_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DoneMsg:
+    saved: list[Path]
+    failed: list[Path]
+
+
+@dataclass(frozen=True, slots=True)
+class _ErrorMsg:
+    pass
+
+
+type _QueueMsg = _ProgressMsg | _DoneMsg | _ErrorMsg
+
 
 def _enable_dpi_awareness() -> None:
     if sys.platform == "win32":
-        try:
+        with contextlib.suppress(AttributeError, OSError):
             import ctypes
 
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
 
 
 def _icon_path() -> Path | None:
-    if getattr(sys, "frozen", False):
-        candidate = Path(sys._MEIPASS) / "icone.ico"
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and isinstance(meipass, str):
+        candidate = Path(meipass) / "icone.ico"
     else:
         candidate = APP_DIR / "icone.ico"
     return candidate if candidate.is_file() else None
@@ -84,9 +128,9 @@ def _is_default_dir(path: Path) -> bool:
         return path == default_dir
 
 
-def _friendly_dest(path: Path) -> str:
+def _friendly_dest(path: Path, sep: str = DEST_SEP) -> str:
     if _is_default_dir(path):
-        return f"Área de Trabalho › {path.name}"
+        return f"Área de Trabalho {sep} {path.name}"
     return str(path)
 
 
@@ -94,23 +138,15 @@ def _truncate_name(name: str, max_len: int = 46) -> str:
     if len(name) <= max_len:
         return name
     keep_end = 14
-    keep_start = max_len - keep_end - 1
-    return f"{name[:keep_start]}…{name[-keep_end:]}"
-
-
-def _failed_name(item: object) -> str:
-    if isinstance(item, tuple) and item:
-        item = item[0]
-    if isinstance(item, Path):
-        return item.name
-    return Path(str(item)).name
+    keep_start = max_len - keep_end - 3
+    return f"{name[:keep_start]}...{name[-keep_end:]}"
 
 
 def _make_button(
     parent: tk.Misc,
     text: str,
-    command,
-    font: tuple,
+    command: Callable[[], object],
+    font: _FontSpec,
     bg: str,
     hover_bg: str,
     fg: str,
@@ -138,11 +174,11 @@ def _make_button(
         highlightcolor=hover_bg,
     )
 
-    def _on_enter(_event):
+    def _on_enter(_event: tk.Event[tk.Button]) -> None:
         if str(btn["state"]) == "normal":
             btn.configure(bg=hover_bg)
 
-    def _on_leave(_event):
+    def _on_leave(_event: tk.Event[tk.Button]) -> None:
         if str(btn["state"]) == "normal":
             btn.configure(bg=bg)
 
@@ -161,28 +197,28 @@ class ConverterApp:
 
         icon = _icon_path()
         if icon is not None:
-            try:
-                self.root.iconbitmap(str(icon))
-            except Exception:
-                pass
+            with contextlib.suppress(tk.TclError):
+                cast(_IconBitmapWindow, self.root).iconbitmap(str(icon))
 
         family = _pick_font_family(root)
-        self.f_title = (family, 24, "bold")
-        self.f_subtitle = (family, 16)
-        self.f_drop = (family, 18, "bold")
-        self.f_body = (family, 16)
-        self.f_body_bold = (family, 16, "bold")
-        self.f_btn_main = (family, 18, "bold")
-        self.f_btn_sec = (family, 13, "bold")
-        self.f_small = (family, 13)
-        self.f_check = (family, 48, "bold")
-        self.f_list = (family, 14)
+        self.f_title: _FontSpec = (family, 24, "bold")
+        self.f_subtitle: _FontSpec = (family, 16)
+        self.f_drop: _FontSpec = (family, 18, "bold")
+        self.f_body: _FontSpec = (family, 16)
+        self.f_body_bold: _FontSpec = (family, 16, "bold")
+        self.f_btn_main: _FontSpec = (family, 18, "bold")
+        self.f_btn_sec: _FontSpec = (family, 13, "bold")
+        self.f_small: _FontSpec = (family, 13)
+        self.f_list: _FontSpec = (family, 14)
+        self._dest_sep = (
+            DEST_SEP
+            if tkfont.Font(root=root, font=self.f_small).measure(DEST_SEP) > 0
+            else ">"
+        )
 
         self.style = ttk.Style(root)
-        try:
+        with contextlib.suppress(tk.TclError):
             self.style.theme_use("clam")
-        except tk.TclError:
-            pass
         self.style.configure(
             "Converter.Horizontal.TProgressbar",
             thickness=28,
@@ -198,7 +234,9 @@ class ConverterApp:
         self.closing_requested = False
         self._current_screen = 1
         self._drop_leave_job: str | None = None
-        self._queue: queue.Queue = queue.Queue()
+        self._poll_job: str | None = None
+        self._cancel_wait_job: str | None = None
+        self._queue: queue.Queue[_QueueMsg] = queue.Queue()
         self._cancel_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._close_dialog: tk.Toplevel | None = None
@@ -237,7 +275,7 @@ class ConverterApp:
     def _register_wrap(self, label: tk.Label, margin: int = 80) -> None:
         self._wrap_labels.append((label, margin))
 
-    def _on_resize(self, event: tk.Event) -> None:
+    def _on_resize(self, event: tk.Event[tk.Frame]) -> None:
         if event.width < 200:
             return
         for label, margin in self._wrap_labels:
@@ -293,6 +331,52 @@ class ConverterApp:
         self.notice_label.pack(fill="x")
         self._register_wrap(self.notice_label, 110)
 
+        # Rodapé: empacotado antes da área de soltura para nunca sumir em 150% DPI
+        footer = tk.Frame(frame, bg=BG_MAIN)
+        footer.pack(fill="x", side="bottom")
+
+        self.dest_label = tk.Label(
+            footer,
+            text="",
+            font=self.f_small,
+            bg=BG_MAIN,
+            fg=TEXT_SECONDARY,
+            justify="center",
+        )
+        self.dest_label.pack(fill="x", pady=(0, 10))
+        self._register_wrap(self.dest_label, 64)
+
+        sec_row = tk.Frame(footer, bg=BG_MAIN)
+        sec_row.pack()
+
+        self.btn_open_start = _make_button(
+            sec_row,
+            text="ABRIR PASTA DOS MP3 SALVOS",
+            command=self._open_output_dir,
+            font=self.f_btn_sec,
+            bg=SEC_BG,
+            hover_bg=SEC_HOVER,
+            fg=TEXT_PRIMARY,
+            padx=16,
+            pady=10,
+            border_color=SEC_BORDER,
+        )
+        self.btn_open_start.pack(side="left", padx=(0, 10))
+
+        self.btn_change_dir = _make_button(
+            sec_row,
+            text="TROCAR PASTA ONDE SALVAR",
+            command=self._change_output_dir,
+            font=self.f_btn_sec,
+            bg=SEC_BG,
+            hover_bg=SEC_HOVER,
+            fg=TEXT_PRIMARY,
+            padx=16,
+            pady=10,
+            border_color=SEC_BORDER,
+        )
+        self.btn_change_dir.pack(side="left")
+
         # Área grande de arrastar e soltar
         self.drop_box = tk.Frame(
             frame,
@@ -342,67 +426,20 @@ class ConverterApp:
         )
         self.btn_choose.pack()
 
-        # Rodapé: pasta de destino + botões secundários discretos
-        footer = tk.Frame(frame, bg=BG_MAIN)
-        footer.pack(fill="x", side="bottom")
+        # Toda a tela inicial aceita arrastar e soltar (título, aviso, caixa e rodapé)
+        self._bind_dnd_tree(frame)
 
-        self.dest_label = tk.Label(
-            footer,
-            text="",
-            font=self.f_small,
-            bg=BG_MAIN,
-            fg=TEXT_SECONDARY,
-            justify="center",
-        )
-        self.dest_label.pack(fill="x", pady=(0, 10))
-        self._register_wrap(self.dest_label, 64)
-
-        sec_row = tk.Frame(footer, bg=BG_MAIN)
-        sec_row.pack()
-
-        self.btn_open_start = _make_button(
-            sec_row,
-            text="ABRIR PASTA DOS MP3 SALVOS",
-            command=self._open_output_dir,
-            font=self.f_btn_sec,
-            bg=SEC_BG,
-            hover_bg=SEC_HOVER,
-            fg=TEXT_PRIMARY,
-            padx=16,
-            pady=10,
-            border_color=SEC_BORDER,
-        )
-        self.btn_open_start.pack(side="left", padx=(0, 10))
-
-        self.btn_change_dir = _make_button(
-            sec_row,
-            text="TROCAR PASTA ONDE SALVAR",
-            command=self._change_output_dir,
-            font=self.f_btn_sec,
-            bg=SEC_BG,
-            hover_bg=SEC_HOVER,
-            fg=TEXT_PRIMARY,
-            padx=16,
-            pady=10,
-            border_color=SEC_BORDER,
-        )
-        self.btn_change_dir.pack(side="left")
-
-        for widget in (
-            frame,
-            self.drop_box,
-            self.drop_inner,
-            self.drop_hint,
-            self.drop_or,
-            self.btn_choose,
-        ):
-            self._bind_dnd(widget)
+    def _bind_dnd_tree(self, widget: tk.Misc) -> None:
+        self._bind_dnd(widget)
+        for child in widget.winfo_children():
+            self._bind_dnd_tree(child)
 
     def _bind_dnd(self, widget: tk.Misc) -> None:
-        widget.drop_target_register(DND_FILES)
-        widget.dnd_bind("<<DropEnter>>", self._on_drop_enter)
-        widget.dnd_bind("<<DropLeave>>", self._on_drop_leave)
-        widget.dnd_bind("<<Drop>>", self._on_drop)
+        target = cast("DnDWidget", widget)
+        target.drop_target_register(DND_FILES)
+        target.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+        target.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+        target.dnd_bind("<<Drop>>", self._on_drop)
 
     def _set_drop_highlight(self, active: bool) -> None:
         bg = BG_DROP_ACTIVE if active else BG_CARD
@@ -417,31 +454,34 @@ class ConverterApp:
         self.drop_hint.configure(bg=bg, text=hint)
         self.drop_or.configure(bg=bg)
 
-    def _on_drop_enter(self, _event=None):
+    def _on_drop_enter(self, _event: DnDEvent | None = None) -> None:
         if self.converting or self._current_screen != 1:
             return
         if self._drop_leave_job is not None:
-            self.root.after_cancel(self._drop_leave_job)
+            with contextlib.suppress(tk.TclError):
+                self.root.after_cancel(self._drop_leave_job)
             self._drop_leave_job = None
         self._set_drop_highlight(True)
 
-    def _on_drop_leave(self, _event=None):
+    def _on_drop_leave(self, _event: DnDEvent | None = None) -> None:
         if self._drop_leave_job is not None:
-            self.root.after_cancel(self._drop_leave_job)
+            with contextlib.suppress(tk.TclError):
+                self.root.after_cancel(self._drop_leave_job)
         self._drop_leave_job = self.root.after(60, self._clear_drop_highlight)
 
     def _clear_drop_highlight(self) -> None:
         self._drop_leave_job = None
         self._set_drop_highlight(False)
 
-    def _on_drop(self, event):
+    def _on_drop(self, event: DnDEvent) -> None:
         if self._drop_leave_job is not None:
-            self.root.after_cancel(self._drop_leave_job)
+            with contextlib.suppress(tk.TclError):
+                self.root.after_cancel(self._drop_leave_job)
             self._drop_leave_job = None
         self._set_drop_highlight(False)
         if self.converting or self._current_screen != 1:
             return
-        raw_paths = self.root.tk.splitlist(event.data)
+        raw_paths = cast(_SplitListTk, self.root.tk).splitlist(event.data)
         self._handle_selected_paths(raw_paths)
 
     def _show_notice(self, message: str) -> None:
@@ -455,7 +495,7 @@ class ConverterApp:
 
     def _update_dest_label(self) -> None:
         self.dest_label.configure(
-            text=f"Os MP3 vão para: {_friendly_dest(self.output_dir)}"
+            text=f"Os MP3 vão para: {_friendly_dest(self.output_dir, self._dest_sep)}"
         )
 
     # ------------------------------------------------------------------
@@ -526,17 +566,69 @@ class ConverterApp:
         frame = tk.Frame(self.container, bg=BG_MAIN, padx=28, pady=24)
         self.screen_done = frame
 
+        # Ações empacotadas antes do conteúdo para nunca sumirem em 150% DPI
+        self.done_actions = tk.Frame(frame, bg=BG_MAIN)
+        self.done_actions.pack(fill="x", side="bottom", pady=(14, 0))
+
+        self.btn_open_done = _make_button(
+            self.done_actions,
+            text="ABRIR PASTA DOS ÁUDIOS",
+            command=self._open_output_dir,
+            font=self.f_btn_main,
+            bg=GREEN_BG,
+            hover_bg=GREEN_HOVER,
+            fg="#FFFFFF",
+            padx=32,
+            pady=16,
+        )
+
+        self.btn_more_secondary = _make_button(
+            self.done_actions,
+            text="CONVERTER MAIS ÁUDIOS",
+            command=self.show_start,
+            font=self.f_btn_sec,
+            bg=SEC_BG,
+            hover_bg=SEC_HOVER,
+            fg=TEXT_PRIMARY,
+            padx=24,
+            pady=12,
+            border_color=SEC_BORDER,
+        )
+
+        self.btn_more_primary = _make_button(
+            self.done_actions,
+            text="CONVERTER MAIS ÁUDIOS",
+            command=self.show_start,
+            font=self.f_btn_main,
+            bg=BLUE_BG,
+            hover_bg=BLUE_HOVER,
+            fg="#FFFFFF",
+            padx=32,
+            pady=16,
+        )
+
         self.done_content = tk.Frame(frame, bg=BG_MAIN)
         self.done_content.pack(fill="both", expand=True)
 
-        self.done_check_badge = tk.Label(
+        self.done_spacer_top = tk.Frame(self.done_content, bg=BG_MAIN)
+
+        self.done_check_badge = tk.Canvas(
             self.done_content,
-            text="✔",
-            font=self.f_check,
-            bg=GREEN_SOFT,
-            fg=GREEN_BG,
-            padx=26,
-            pady=4,
+            width=92,
+            height=92,
+            bg=BG_MAIN,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.done_check_badge.create_oval(
+            4, 4, 88, 88, fill=GREEN_BG, outline=GREEN_BG
+        )
+        self.done_check_badge.create_line(
+            [26, 48, 41, 63, 67, 32],
+            fill="#FFFFFF",
+            width=9,
+            capstyle="round",
+            joinstyle="round",
         )
 
         self.done_headline = tk.Label(
@@ -558,6 +650,8 @@ class ConverterApp:
             justify="center",
         )
         self._register_wrap(self.done_subpath, 72)
+
+        self.done_spacer_bot = tk.Frame(self.done_content, bg=BG_MAIN)
 
         # Caixa amarela de avisos (falhas parciais ou totais)
         self.warn_box = tk.Frame(
@@ -605,54 +699,15 @@ class ConverterApp:
             padx=10,
             pady=8,
             wrap="word",
-            height=4,
+            height=2,
             cursor="arrow",
             yscrollcommand=self.warn_scroll.set,
         )
-        self.warn_scroll.configure(command=self.warn_text.yview)
+        self.warn_scroll.configure(
+            command=cast(_YScrollable, self.warn_text).yview
+        )
         self.warn_text.pack(side="left", fill="both", expand=True)
         self.warn_scroll.pack(side="right", fill="y")
-
-        # Ações da tela 3
-        self.done_actions = tk.Frame(frame, bg=BG_MAIN)
-        self.done_actions.pack(fill="x", side="bottom", pady=(14, 0))
-
-        self.btn_open_done = _make_button(
-            self.done_actions,
-            text="ABRIR PASTA DOS ÁUDIOS",
-            command=self._open_output_dir,
-            font=self.f_btn_main,
-            bg=GREEN_BG,
-            hover_bg=GREEN_HOVER,
-            fg="#FFFFFF",
-            padx=32,
-            pady=16,
-        )
-
-        self.btn_more_secondary = _make_button(
-            self.done_actions,
-            text="CONVERTER MAIS ÁUDIOS",
-            command=self.show_start,
-            font=self.f_btn_sec,
-            bg=SEC_BG,
-            hover_bg=SEC_HOVER,
-            fg=TEXT_PRIMARY,
-            padx=24,
-            pady=12,
-            border_color=SEC_BORDER,
-        )
-
-        self.btn_more_primary = _make_button(
-            self.done_actions,
-            text="CONVERTER MAIS ÁUDIOS",
-            command=self.show_start,
-            font=self.f_btn_main,
-            bg=BLUE_BG,
-            hover_bg=BLUE_HOVER,
-            fg="#FFFFFF",
-            padx=32,
-            pady=16,
-        )
 
     # ------------------------------------------------------------------
     # Navegação entre telas
@@ -680,11 +735,13 @@ class ConverterApp:
         self.progress_file.configure(text=display)
         self._switch_screen(self.screen_progress, 2)
 
-    def show_done(self, saved: list, failed: list) -> None:
+    def show_done(self, saved: list[Path], failed: list[Path]) -> None:
         for w in (
+            self.done_spacer_top,
             self.done_check_badge,
             self.done_headline,
             self.done_subpath,
+            self.done_spacer_bot,
             self.warn_box,
         ):
             w.pack_forget()
@@ -695,7 +752,7 @@ class ConverterApp:
         ):
             b.pack_forget()
 
-        failed_names = [_failed_name(item) for item in failed]
+        failed_names = [p.name for p in failed]
         n_saved = len(saved)
         n_failed = len(failed_names)
 
@@ -712,8 +769,14 @@ class ConverterApp:
             else:
                 headline = f"{n_saved} áudios foram salvos {place}"
 
-            top_pad = (6, 10) if n_failed else (32, 16)
-            self.done_check_badge.pack(pady=top_pad)
+            if n_failed == 0:
+                self.done_actions.pack_configure(pady=(14, 24))
+                self.done_spacer_top.pack(fill="both", expand=True)
+                self.done_check_badge.pack(pady=(0, 18))
+            else:
+                self.done_actions.pack_configure(pady=(14, 0))
+                self.done_check_badge.pack(pady=(4, 10))
+
             self.done_headline.configure(text=headline)
             self.done_headline.pack(fill="x", pady=(0, 6))
 
@@ -721,17 +784,20 @@ class ConverterApp:
                 self.done_subpath.configure(text=str(self.output_dir))
                 self.done_subpath.pack(fill="x", pady=(0, 10))
 
-            if n_failed > 0:
+            if n_failed == 0:
+                self.done_spacer_bot.pack(fill="both", expand=True)
+            else:
                 if n_failed == 1:
                     w_title = "1 arquivo não pôde ser convertido:"
                 else:
                     w_title = f"{n_failed} arquivos não puderam ser convertidos:"
-                self._populate_warning_box(w_title, "", failed_names, max_lines=5)
+                self._populate_warning_box(w_title, "", failed_names)
                 self.warn_box.pack(fill="both", expand=True, pady=(8, 0))
 
-            self.btn_open_done.pack(pady=(0, 10))
+            self.btn_open_done.pack(pady=(0, 12))
             self.btn_more_secondary.pack()
         else:
+            self.done_actions.pack_configure(pady=(14, 0))
             if n_failed == 1:
                 w_title = "Não foi possível converter este arquivo."
                 w_hint = (
@@ -744,14 +810,14 @@ class ConverterApp:
                     "Eles podem não ter som ou estar com defeito. "
                     "Seus arquivos originais não foram alterados."
                 )
-            self._populate_warning_box(w_title, w_hint, failed_names, max_lines=8)
-            self.warn_box.pack(fill="both", expand=True, pady=(16, 0))
+            self._populate_warning_box(w_title, w_hint, failed_names)
+            self.warn_box.pack(fill="both", expand=True, pady=(10, 0))
             self.btn_more_primary.pack()
 
         self._switch_screen(self.screen_done, 3)
 
     def _populate_warning_box(
-        self, title: str, hint: str, names: list[str], max_lines: int
+        self, title: str, hint: str, names: list[str]
     ) -> None:
         self.warn_title.configure(text=title)
         if hint:
@@ -760,10 +826,8 @@ class ConverterApp:
         else:
             self.warn_hint.pack_forget()
 
-        lines = [f"• {name}" for name in names]
-        self.warn_text.configure(
-            state="normal", height=min(max(len(lines), 2), max_lines)
-        )
+        lines = [f"- {name}" for name in names]
+        self.warn_text.configure(state="normal", height=2)
         self.warn_text.delete("1.0", "end")
         self.warn_text.insert("1.0", "\n".join(lines))
         self.warn_text.configure(state="disabled")
@@ -774,11 +838,7 @@ class ConverterApp:
     def _choose_files(self) -> None:
         if self.converting:
             return
-        exts = sorted(
-            ext if ext.startswith(".") else f".{ext}"
-            for ext in core.SUPPORTED_EXTS
-        )
-        patterns = " ".join(f"*{ext}" for ext in exts)
+        patterns = " ".join(f"*{ext}" for ext in sorted(core.SUPPORTED_EXTS))
         filetypes = [
             ("Áudios e vídeos", patterns),
             ("Todos os arquivos", "*.*"),
@@ -808,12 +868,27 @@ class ConverterApp:
         if not chosen:
             return
         new_dir = Path(chosen)
-        core.save_output_dir(new_dir)
+        if not core.is_writable_dir(new_dir):
+            self._show_friendly_error(
+                "Não tenho permissão para salvar arquivos nessa pasta. "
+                "Escolha outra pasta."
+            )
+            return
+        try:
+            core.save_output_dir(new_dir)
+        except OSError:
+            self._show_friendly_error(
+                "Não consegui salvar a escolha dessa pasta. "
+                "Escolha outra pasta."
+            )
+            return
         self.output_dir = new_dir
         self._update_dest_label()
         self._hide_notice()
 
     def _open_output_dir(self) -> None:
+        self.output_dir = core.load_output_dir()
+        self._update_dest_label()
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             if sys.platform == "win32":
@@ -824,13 +899,13 @@ class ConverterApp:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-        except Exception:
+        except OSError:
             self._show_friendly_error(
                 "Não consegui abrir a pasta dos MP3.\n"
                 "Verifique se o local escolhido ainda está disponível."
             )
 
-    def _handle_selected_paths(self, raw_paths) -> None:
+    def _handle_selected_paths(self, raw_paths: Sequence[str | Path]) -> None:
         if self.converting:
             return
         self.output_dir = core.load_output_dir()
@@ -864,22 +939,23 @@ class ConverterApp:
         msg_queue = self._queue
 
         def _on_progress(done: int, total: int, current_name: str) -> None:
-            msg_queue.put(("progress", done, total, current_name))
+            msg_queue.put(_ProgressMsg(done, total, current_name))
 
         def _worker() -> None:
             try:
                 saved, failed = core.convert_all(
                     files, output_dir, _on_progress, cancel_event
                 )
-                msg_queue.put(("done", saved, failed))
-            except Exception:
-                msg_queue.put(("error",))
+                msg_queue.put(_DoneMsg(saved, failed))
+            except Exception:  # noqa: BLE001 - top-level worker boundary shows friendly UI error
+                msg_queue.put(_ErrorMsg())
 
         self._worker_thread = threading.Thread(target=_worker, daemon=True)
         self._worker_thread.start()
-        self.root.after(50, self._poll_queue)
+        self._poll_job = self.root.after(50, self._poll_queue)
 
     def _poll_queue(self) -> None:
+        self._poll_job = None
         if not self.root.winfo_exists():
             return
         finished = False
@@ -889,35 +965,33 @@ class ConverterApp:
             except queue.Empty:
                 break
 
-            kind = item[0]
-            if kind == "progress":
-                _, done, total, current_name = item
-                self.progress_bar.configure(maximum=max(total, 1), value=done)
-                self.progress_title.configure(
-                    text=f"Convertendo {done} de {total}..."
+            if isinstance(item, _ProgressMsg):
+                self.progress_bar.configure(
+                    maximum=max(item.total, 1), value=item.done
                 )
-                if current_name:
+                self.progress_title.configure(
+                    text=f"Convertendo {item.done} de {item.total}..."
+                )
+                if item.current_name:
                     self.progress_file.configure(
-                        text=_truncate_name(current_name)
+                        text=_truncate_name(item.current_name)
                     )
-            elif kind == "done":
-                _, saved, failed = item
+            elif isinstance(item, _DoneMsg):
                 finished = True
                 self.converting = False
                 if self.closing_requested:
-                    self._destroy_close_dialog()
-                    self.root.destroy()
+                    self._destroy_root()
                     return
                 self._destroy_close_dialog()
-                self.show_done(saved, failed)
+                self.show_done(item.saved, item.failed)
                 return
-            elif kind == "error":
+            else:
                 finished = True
                 self.converting = False
-                self._destroy_close_dialog()
                 if self.closing_requested:
-                    self.root.destroy()
+                    self._destroy_root()
                     return
+                self._destroy_close_dialog()
                 self.show_start()
                 self._show_friendly_error(
                     "Aconteceu um problema inesperado ao converter os áudios.\n"
@@ -927,17 +1001,37 @@ class ConverterApp:
                 return
 
         if not finished and self.converting:
-            self.root.after(50, self._poll_queue)
+            self._poll_job = self.root.after(50, self._poll_queue)
 
     # ------------------------------------------------------------------
     # Fechar janela durante conversão
     # ------------------------------------------------------------------
+    def _cancel_pending_jobs(self) -> None:
+        for job in (
+            self._poll_job,
+            self._cancel_wait_job,
+            self._drop_leave_job,
+        ):
+            if job is not None:
+                with contextlib.suppress(tk.TclError):
+                    self.root.after_cancel(job)
+        self._poll_job = None
+        self._cancel_wait_job = None
+        self._drop_leave_job = None
+
+    def _destroy_root(self) -> None:
+        self.converting = False
+        self._cancel_pending_jobs()
+        self._destroy_close_dialog()
+        if self.root.winfo_exists():
+            self.root.destroy()
+
     def _on_close(self) -> None:
         if not self.converting:
-            self.root.destroy()
+            self._destroy_root()
             return
         if self._close_dialog is not None and self._close_dialog.winfo_exists():
-            self._close_dialog.lift()
+            cast(_LiftableWindow, self._close_dialog).lift()
             self._close_dialog.focus_force()
             return
         self._open_close_dialog()
@@ -1021,10 +1115,8 @@ class ConverterApp:
 
     def _destroy_close_dialog(self) -> None:
         if self._close_dialog is not None and self._close_dialog.winfo_exists():
-            try:
+            with contextlib.suppress(tk.TclError):
                 self._close_dialog.grab_release()
-            except Exception:
-                pass
             self._close_dialog.destroy()
         self._close_dialog = None
         self._close_label = None
@@ -1041,13 +1133,13 @@ class ConverterApp:
         self._wait_cancel_and_destroy()
 
     def _wait_cancel_and_destroy(self) -> None:
+        self._cancel_wait_job = None
         if self._worker_thread is not None and self._worker_thread.is_alive():
-            self.root.after(50, self._wait_cancel_and_destroy)
+            self._cancel_wait_job = self.root.after(
+                50, self._wait_cancel_and_destroy
+            )
             return
-        self.converting = False
-        self._destroy_close_dialog()
-        if self.root.winfo_exists():
-            self.root.destroy()
+        self._destroy_root()
 
     # ------------------------------------------------------------------
     # Mensagem amigável para qualquer erro inesperado
@@ -1090,7 +1182,12 @@ class ConverterApp:
         dlg.grab_set()
         btn_ok.focus_set()
 
-    def _handle_tk_exception(self, _exc_type, _exc_value, _exc_tb) -> None:
+    def _handle_tk_exception(
+        self,
+        _exc_type: type[BaseException],
+        _exc_value: BaseException,
+        _exc_tb: TracebackType | None,
+    ) -> None:
         if not self.root.winfo_exists():
             return
         self._show_friendly_error(

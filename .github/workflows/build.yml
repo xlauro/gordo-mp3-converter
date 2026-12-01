@@ -9,22 +9,54 @@ permissions:
   contents: write
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Instalar ffmpeg para testes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Sincronizar dependencias
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: uv run --frozen ruff check
+
+      - name: Basedpyright (Linux)
+        run: uv run --frozen basedpyright
+
+      - name: Basedpyright (Windows)
+        run: uv run --frozen basedpyright --pythonplatform Windows
+
+      - name: Pytest
+        run: uv run --frozen pytest -W error
+
   build:
+    needs: check
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configurar Python 3.13
-        uses: actions/setup-python@v5
+      - name: Configurar uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.13"
+          enable-cache: true
 
-      - name: Instalar dependencias
+      - name: Sincronizar dependencias
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          uv sync --frozen
+          uv run --frozen python -c "import tkinter, tkinterdnd2; print(tkinter.TclVersion, tkinterdnd2.DND_FILES)"
 
       - name: Garantir Inno Setup
         shell: pwsh

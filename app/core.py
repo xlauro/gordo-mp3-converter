@@ -1,20 +1,37 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import ctypes
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
-SUPPORTED_EXTS: frozenset[str] = frozenset({
-    ".ogg", ".opus", ".m4a", ".aac", ".amr", ".3gp",
-    ".wav", ".flac", ".wma", ".aiff", ".aif", ".mp3",
-    ".mp4", ".webm", ".mov",
-})
+SUPPORTED_EXTS: frozenset[str] = frozenset(
+    {
+        ".ogg",
+        ".opus",
+        ".m4a",
+        ".aac",
+        ".amr",
+        ".3gp",
+        ".wav",
+        ".flac",
+        ".wma",
+        ".aiff",
+        ".aif",
+        ".mp3",
+        ".mp4",
+        ".webm",
+        ".mov",
+    }
+)
 
 _FOLDERID_DESKTOP = uuid.UUID("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}").bytes_le
 
@@ -26,37 +43,47 @@ def _config_file() -> Path:
     return Path.home() / ".config" / "converter-mp3" / "pasta.txt"
 
 
+def is_writable_dir(path: Path) -> bool:
+    try:
+        with tempfile.TemporaryFile(dir=path):
+            return True
+    except OSError:
+        return False
+
+
 def default_output_dir() -> Path:
     if sys.platform == "win32":
         # Windows often moves Desktop into OneDrive; SHGetKnownFolderPath finds the real one.
-        try:
+        with contextlib.suppress(OSError, AttributeError):
             guid = ctypes.create_string_buffer(_FOLDERID_DESKTOP, 16)
             ptr = ctypes.c_void_p()
-            sh = ctypes.windll.shell32.SHGetKnownFolderPath
-            sh.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-            sh.restype = ctypes.c_long
+            sh_proto = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            sh = sh_proto(("SHGetKnownFolderPath", ctypes.windll.shell32))
             if sh(ctypes.byref(guid), 0, None, ctypes.byref(ptr)) == 0 and ptr.value:
                 try:
                     return Path(ctypes.wstring_at(ptr.value)) / "Audios_MP3"
                 finally:
-                    free = ctypes.windll.ole32.CoTaskMemFree
-                    free.argtypes = [ctypes.c_void_p]
+                    free_proto = ctypes.WINFUNCTYPE(None, ctypes.c_void_p)
+                    free = free_proto(("CoTaskMemFree", ctypes.windll.ole32))
                     free(ptr)
-        except Exception:
-            pass
     return Path.home() / "Desktop" / "Audios_MP3"
 
 
 def load_output_dir() -> Path:
-    try:
+    with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
         text = _config_file().read_text(encoding="utf-8").strip()
         if text:
             saved = Path(text)
             if saved.is_absolute():
                 saved.mkdir(parents=True, exist_ok=True)
-                return saved
-    except (OSError, UnicodeDecodeError, ValueError):
-        pass
+                if is_writable_dir(saved):
+                    return saved
     default = default_output_dir()
     default.mkdir(parents=True, exist_ok=True)
     return default
@@ -68,7 +95,7 @@ def save_output_dir(path: Path) -> None:
     cfg.write_text(str(Path(path)), encoding="utf-8")
 
 
-def collect_inputs(paths, output_dir: Path) -> list[Path]:
+def collect_inputs(paths: Iterable[str | os.PathLike[str]], output_dir: Path) -> list[Path]:
     out_res = Path(output_dir).resolve()
     seen: set[Path] = set()
     result: list[Path] = []
@@ -101,8 +128,9 @@ def collect_inputs(paths, output_dir: Path) -> list[Path]:
 
 
 def ffmpeg_exe() -> str:
-    if getattr(sys, "frozen", False):
-        return str(Path(sys._MEIPASS) / "ffmpeg.exe")
+    meipass: object = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and isinstance(meipass, str):
+        return str(Path(meipass) / "ffmpeg.exe")
     exe = shutil.which("ffmpeg")
     if not exe:
         raise FileNotFoundError("ffmpeg não encontrado no PATH")
@@ -115,18 +143,16 @@ def _move_unique(tmp: Path, output_dir: Path, stem: str) -> Path:
         name = f"{stem}.mp3" if n == 0 else f"{stem} ({n}).mp3"
         dest = output_dir / name
         if not os.path.lexists(dest):
-            try:
+            with contextlib.suppress(FileExistsError):
                 os.rename(tmp, dest)
                 return dest
-            except FileExistsError:
-                pass
         n += 1
 
 
 def convert_all(
-    files,
+    files: Iterable[str | os.PathLike[str]],
     output_dir: Path,
-    on_progress,
+    on_progress: Callable[[int, int, str], None] | None,
     cancel: threading.Event,
 ) -> tuple[list[Path], list[Path]]:
     inputs = [Path(f) for f in files]
@@ -136,22 +162,20 @@ def convert_all(
         return [], []
 
     exe = ffmpeg_exe()
-    # PyInstaller --noconsole has no standard handles, so redirect all three explicitly.
-    popen_kwargs: dict = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    if sys.platform == "win32":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    # PyInstaller --noconsole has no standard handles; CREATE_NO_WINDOW hides console flashes.
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
     total = len(inputs)
+    workers = max(1, min(os.cpu_count() or 1, total))
+    # Avoid thread oversubscription when decoding several videos in parallel.
+    thread_args = ["-threads", "1"] if workers > 1 else []
+
     done = 0
     current_name = ""
     state_lock = threading.Lock()
     procs_lock = threading.Lock()
     rename_lock = threading.Lock()
-    active_procs: set[subprocess.Popen] = set()
+    active_procs: set[subprocess.Popen[bytes]] = set()
 
     def convert_one(src: Path) -> tuple[str, Path]:
         nonlocal done, current_name
@@ -166,21 +190,43 @@ def convert_all(
         tmp = output_dir / f"_{uuid.uuid4().hex}.part"
         cmd = [
             exe,
-            "-hide_banner", "-nostdin", "-loglevel", "error",
-            "-i", os.path.abspath(src),
-            "-map", "0:a:0", "-vn",
-            "-ac", "2", "-ar", "44100",
-            "-c:a", "libmp3lame", "-b:a", "192k",
-            "-f", "mp3", "-n", str(tmp),
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            *thread_args,
+            "-i",
+            os.path.abspath(src),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-f",
+            "mp3",
+            "-n",
+            str(tmp),
         ]
 
-        proc: subprocess.Popen | None = None
+        proc: subprocess.Popen[bytes] | None = None
         rc = -1
         try:
             with procs_lock:
                 if cancel.is_set():
                     return ("cancel", src)
-                proc = subprocess.Popen(cmd, **popen_kwargs)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
                 active_procs.add(proc)
             rc = proc.wait()
         except OSError:
@@ -200,11 +246,8 @@ def convert_all(
             else:
                 result = ("fail", src)
         finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
         if not cancel.is_set():
             with state_lock:
@@ -214,10 +257,9 @@ def convert_all(
 
         return result
 
-    workers = max(1, min(os.cpu_count() or 1, total))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         ordered = [pool.submit(convert_one, src) for src in inputs]
-        pending = set(ordered)
+        pending: set[concurrent.futures.Future[tuple[str, Path]]] = set(ordered)
         while pending:
             if cancel.is_set():
                 for fut in list(pending):
@@ -225,11 +267,9 @@ def convert_all(
                 with procs_lock:
                     for proc in list(active_procs):
                         if proc.poll() is None:
-                            try:
+                            with contextlib.suppress(OSError):
                                 proc.kill()
-                            except OSError:
-                                pass
-            finished, pending = concurrent.futures.wait(
+            _, pending = concurrent.futures.wait(
                 pending, timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED
             )
 

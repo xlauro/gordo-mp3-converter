@@ -1,0 +1,39 @@
+[project]
+name = "converter-mp3"
+version = "1.0.0"
+description = "Conversor desktop simples de áudio para MP3 (Windows)"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "tkinterdnd2>=0.7.0",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.29.0",
+    "pillow>=13.0.0",
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+    "ruff>=0.11.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.13"
+include = ["app", "app/converter_mp3.pyw", "tests", "tools"]
+extraPaths = ["app"]
+stubPath = "typings"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+include = ["*.py", "*.pyw", "pyproject.toml"]
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "B", "UP", "SIM", "I", "RUF", "S110", "BLE001", "PERF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
